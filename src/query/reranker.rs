@@ -83,6 +83,10 @@ pub async fn rerank(
         };
     }
 
+    if client.is_judgment_only() {
+        return rerank_judgments(query, chunks, numbered, client).await;
+    }
+
     let structured = client.structured_output_active();
 
     let system = if structured {
@@ -173,6 +177,222 @@ pub async fn rerank(
             }
         }
     }
+}
+
+// ─── Judgment rerank (TypeSafe System One) ───────────────────────────────
+
+/// Character budget for the chunk text in one System One request's state.
+/// Jev's context is 64K tokens; ~80K chars of code stays well below it.
+const JUDGMENT_STATE_CHAR_BUDGET: usize = 80_000;
+
+/// Max `noul` questions per System One request.
+const JUDGMENT_MAX_QUESTIONS: usize = 32;
+
+/// A chunk is kept when its relevance probability reaches this.
+const JUDGMENT_RELEVANCE_THRESHOLD: f64 = 0.5;
+
+/// When no chunk reaches the threshold, keep this many top-scored chunks so a
+/// miscalibrated batch never empties the result.
+const JUDGMENT_MIN_KEEP: usize = 3;
+
+/// Rerank with a judgment-only model: every candidate gets one `noul` question
+/// ("does this chunk help answer the query?"), asked over a state holding the
+/// query and a batch of chunks. Batches run concurrently. Chunks are ordered by
+/// probability; those below the threshold are dropped. Whole chunks are kept
+/// (no line pruning — the model selects, it does not emit line ranges).
+async fn rerank_judgments(
+    query: &str,
+    chunks: &[MergeChunk],
+    numbered: &[Option<String>],
+    client: &LlmClient,
+) -> RerankOutput {
+    let n = chunks.len();
+    let batches = judgment_batches(query, chunks, numbered);
+    let requests: Vec<(serde_json::Value, serde_json::Value)> = batches
+        .iter()
+        .map(|batch| judgment_request(query, chunks, numbered, batch))
+        .collect();
+
+    let raw_request = serde_json::to_string_pretty(
+        &requests
+            .iter()
+            .map(|(state, questions)| serde_json::json!({"state": state, "questions": questions}))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default();
+
+    let start = Instant::now();
+    let responses = futures::future::join_all(
+        requests
+            .iter()
+            .map(|(state, questions)| client.system_one(state, questions)),
+    )
+    .await;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    let mut probs: Vec<Option<f64>> = vec![None; n];
+    let mut raw_responses = Vec::with_capacity(responses.len());
+    let mut errors = Vec::new();
+    for (batch, response) in batches.iter().zip(responses) {
+        let parsed = response.and_then(|body| {
+            let nouls = crate::llm::typesafe::parse_nouls(&body);
+            raw_responses.push(body);
+            nouls
+        });
+        match parsed {
+            Ok(nouls) => {
+                for &i in batch {
+                    probs[i] = nouls.get(&judgment_question_id(i)).copied();
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "TypeSafe rerank batch failed, keeping its chunks unscored");
+                errors.push(e.to_string());
+            }
+        }
+    }
+
+    let raw_response = raw_responses.join("\n---\n");
+    if probs.iter().all(Option::is_none) {
+        return RerankOutput {
+            reranked_indices: (0..n).collect(),
+            line_selections: vec![None; n],
+            raw_request,
+            raw_response,
+            elapsed_ms,
+            fallback_used: true,
+            skip_reason: Some(if errors.is_empty() {
+                "TypeSafe response had no usable noul answers".to_owned()
+            } else {
+                format!("TypeSafe request failed: {}", errors.join("; "))
+            }),
+        };
+    }
+
+    let reranked_indices = order_by_judgment(&probs);
+    RerankOutput {
+        line_selections: vec![None; reranked_indices.len()],
+        reranked_indices,
+        raw_request,
+        raw_response,
+        elapsed_ms,
+        fallback_used: !errors.is_empty(),
+        skip_reason: (!errors.is_empty())
+            .then(|| format!("some TypeSafe batches failed: {}", errors.join("; "))),
+    }
+}
+
+fn judgment_question_id(chunk_index: usize) -> String {
+    format!("c{chunk_index}")
+}
+
+fn judgment_chunk_text(chunk: &MergeChunk, numbered: &[Option<String>], i: usize) -> String {
+    let raw = numbered
+        .get(i)
+        .and_then(|c| c.as_deref())
+        .unwrap_or(&chunk.content);
+    truncate_content(raw, 100)
+}
+
+/// Split chunk indices into batches bounded by question count and state size.
+fn judgment_batches(
+    query: &str,
+    chunks: &[MergeChunk],
+    numbered: &[Option<String>],
+) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut current: Vec<usize> = Vec::new();
+    let mut current_chars = query.len();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let chars = judgment_chunk_text(chunk, numbered, i).len() + chunk.file.len() + 64;
+        let full = current.len() >= JUDGMENT_MAX_QUESTIONS
+            || current_chars + chars > JUDGMENT_STATE_CHAR_BUDGET;
+        if full && !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+            current_chars = query.len();
+        }
+        current.push(i);
+        current_chars += chars;
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// Build `(state, questions)` for one batch. Question text references the
+/// chunk by its position in `state.chunks`; the id carries the global index.
+fn judgment_request(
+    query: &str,
+    chunks: &[MergeChunk],
+    numbered: &[Option<String>],
+    batch: &[usize],
+) -> (serde_json::Value, serde_json::Value) {
+    let state_chunks: Vec<serde_json::Value> = batch
+        .iter()
+        .map(|&i| {
+            let chunk = &chunks[i];
+            serde_json::json!({
+                "file": chunk.file,
+                "lines": format!("{}-{}", chunk.line_start, chunk.line_end),
+                "symbol": chunk.symbol,
+                "code": judgment_chunk_text(chunk, numbered, i),
+            })
+        })
+        .collect();
+    let state = serde_json::json!({ "query": query, "chunks": state_chunks });
+
+    let questions: serde_json::Map<String, serde_json::Value> = batch
+        .iter()
+        .enumerate()
+        .map(|(pos, &i)| {
+            (
+                judgment_question_id(i),
+                serde_json::json!({
+                    "type": "noul",
+                    "instructions": format!(
+                        "The code in `chunks[{pos}]` directly helps answer the code search \
+                         request in `query`: it implements, defines, calls, configures or \
+                         documents what the request asks about."
+                    ),
+                }),
+            )
+        })
+        .collect();
+    (state, serde_json::Value::Object(questions))
+}
+
+/// Order chunks by relevance probability (stable on ties, so vector order
+/// breaks them). Scored chunks below the threshold are dropped; unscored chunks
+/// (their batch failed) are kept after the scored ones in original order. If no
+/// scored chunk passes, the top `JUDGMENT_MIN_KEEP` scored chunks are kept.
+fn order_by_judgment(probs: &[Option<f64>]) -> Vec<usize> {
+    let mut scored: Vec<(usize, f64)> = probs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.map(|p| (i, p)))
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    let passing = scored
+        .iter()
+        .take_while(|(_, p)| *p >= JUDGMENT_RELEVANCE_THRESHOLD)
+        .count();
+    let keep = if passing == 0 {
+        JUDGMENT_MIN_KEEP.min(scored.len())
+    } else {
+        passing
+    };
+
+    let mut out: Vec<usize> = scored[..keep].iter().map(|(i, _)| *i).collect();
+    out.extend(
+        probs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.is_none())
+            .map(|(i, _)| i),
+    );
+    out
 }
 
 // ─── Agentic RAG rerank ──────────────────────────────────────────────────
@@ -1736,6 +1956,73 @@ mod tests {
             symbol_fqn: None,
             symbol_kind: None,
         }
+    }
+
+    // ── judgment rerank ──────────────────────────────────────────────────
+
+    #[test]
+    fn judgment_orders_by_probability_and_drops_irrelevant() {
+        let probs = vec![Some(0.2), Some(0.9), Some(0.6), Some(0.9)];
+        // Stable on ties: chunk 1 stays ahead of chunk 3.
+        assert_eq!(order_by_judgment(&probs), vec![1, 3, 2]);
+    }
+
+    #[test]
+    fn judgment_keeps_top_when_nothing_passes() {
+        let probs = vec![Some(0.1), Some(0.3), Some(0.05), Some(0.2)];
+        assert_eq!(order_by_judgment(&probs), vec![1, 3, 0]);
+    }
+
+    #[test]
+    fn judgment_keeps_unscored_chunks_after_scored() {
+        let probs = vec![None, Some(0.7), None, Some(0.1)];
+        assert_eq!(order_by_judgment(&probs), vec![1, 0, 2]);
+    }
+
+    #[test]
+    fn judgment_batches_respect_question_cap() {
+        let chunks: Vec<MergeChunk> = (0..70).map(|i| chunk(i, i + 1)).collect();
+        let numbered = vec![None; chunks.len()];
+        let batches = judgment_batches("q", &chunks, &numbered);
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![JUDGMENT_MAX_QUESTIONS, JUDGMENT_MAX_QUESTIONS, 6]
+        );
+        let flat: Vec<usize> = batches.concat();
+        assert_eq!(flat, (0..70).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn judgment_batches_respect_char_budget() {
+        let mut big = chunk(1, 2);
+        big.content = "x".repeat(JUDGMENT_STATE_CHAR_BUDGET / 2);
+        let chunks = vec![big.clone(), big.clone(), big];
+        let numbered = vec![None; chunks.len()];
+        let batches = judgment_batches("q", &chunks, &numbered);
+        assert_eq!(batches, vec![vec![0], vec![1], vec![2]]);
+    }
+
+    #[test]
+    fn judgment_request_references_batch_positions() {
+        let chunks: Vec<MergeChunk> = (0..4).map(|i| chunk(i * 10, i * 10 + 5)).collect();
+        let numbered = vec![None, Some("11: fn a()".to_owned()), None, None];
+        let (state, questions) = judgment_request("find a", &chunks, &numbered, &[1, 3]);
+        assert_eq!(state["query"], "find a");
+        assert_eq!(state["chunks"][0]["code"], "11: fn a()");
+        assert_eq!(state["chunks"][1]["lines"], "30-35");
+        assert_eq!(questions["c1"]["type"], "noul");
+        assert!(
+            questions["c1"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("`chunks[0]`")
+        );
+        assert!(
+            questions["c3"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("`chunks[1]`")
+        );
     }
 
     // ── sanitize_ranges ──────────────────────────────────────────────────

@@ -384,7 +384,9 @@ pub(crate) async fn run_query_with_filters_and_mode(
     // indices address THAT pool. On the single-shot path it's None and indices
     // address the base `merged`/`numbered`.
     let (rerank_output, extended_pool) = match (agentic_rag, llm_client, repo_filter) {
-        (true, Some(client), Some(repo)) => {
+        // Judgment-only providers (TypeSafe) cannot drive a tool-calling loop;
+        // they fall through to the single-shot path, which scores chunks.
+        (true, Some(client), Some(repo)) if !client.is_judgment_only() => {
             let (out, pool) = reranker::rerank_agentic(
                 query,
                 &merged,
