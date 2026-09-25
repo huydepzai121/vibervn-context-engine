@@ -44,7 +44,7 @@ vibervn-context-engine --port 6699
 | 增量索引 | 仅重新索引已变更的文件（mtime + 监听器），通过逐文件提交标记实现崩溃安全 |
 | 实时文件监听 | `notify`（带去抖）在文件变更时自动触发重新索引 |
 | Voyage AI 嵌入 | 带磁盘缓存的 HTTP 嵌入客户端，避免重复 API 调用 |
-| LLM 重排序 | 使用 LLM（OpenAI / Google）对候选片段重新排序；可选，可禁用 |
+| LLM 重排序 | 使用 LLM（OpenAI / Google）对候选片段重新排序，或用 TypeSafe Jev 为其相关性打分；可选，可禁用 |
 | 内嵌 SurrealDB | 存储片段、符号和边；每个仓库一个数据存储 |
 | HTTP API + Web 界面 | 配置管理、索引浏览器和查询测试控制台 |
 | MCP 服务器 | 通过可流式 HTTP 暴露 `codebase-retrieval` 和 `file-retrieval` 工具 |

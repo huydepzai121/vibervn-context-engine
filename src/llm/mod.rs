@@ -1,5 +1,6 @@
 pub mod google;
 pub mod openai;
+pub mod typesafe;
 
 use crate::config::LlmConfig;
 use anyhow::{Result, bail};
@@ -112,6 +113,38 @@ impl LlmClient {
             openai_base_url: config.openai_base_url.clone(),
             openai_force_tool_use: config.openai_force_tool_use,
         })
+    }
+
+    /// Whether this client is a judgment-only provider (TypeSafe System One).
+    /// Such providers return typed probabilities, never text or tool calls, so
+    /// the reranker scores chunks with `noul` questions and the agentic loop /
+    /// repo chat cannot run on them.
+    pub fn is_judgment_only(&self) -> bool {
+        self.provider == "typesafe"
+    }
+
+    /// Send a TypeSafe System One request, rotating through keys on failure.
+    /// Returns the raw response body.
+    pub async fn system_one(
+        &self,
+        state: &serde_json::Value,
+        questions: &serde_json::Value,
+    ) -> Result<String> {
+        let body = typesafe::request_body(&self.model, state, questions);
+        let n_keys = self.api_keys.len();
+        let start_cursor = self.key_cursor.fetch_add(1, Ordering::Relaxed) % n_keys;
+        let mut last_err = None;
+        for offset in 0..n_keys {
+            let key_idx = (start_cursor + offset) % n_keys;
+            match typesafe::system_one(&self.http, &self.api_keys[key_idx], &body).await {
+                Ok(response) => return Ok(response),
+                Err(e) => {
+                    warn!(key_index = key_idx, error = %e, "TypeSafe call failed — trying next key");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap())
     }
 
     /// Whether this client will request native JSON output for reranking.
@@ -303,6 +336,10 @@ impl LlmClient {
                     )),
                 }
             }
+            "typesafe" => bail!(
+                "TypeSafe (Jev) returns typed judgments, not text or tool calls; \
+                 use a Google/OpenAI model for chat and agentic RAG"
+            ),
             other => bail!("unsupported LLM provider for tool-calling: {other}"),
         }
     }
@@ -475,6 +512,10 @@ impl LlmClient {
                     )),
                 }
             }
+            "typesafe" => bail!(
+                "TypeSafe (Jev) returns typed judgments, not text or tool calls; \
+                 use a Google/OpenAI model for chat and agentic RAG"
+            ),
             other => bail!("unsupported LLM provider for tool-calling: {other}"),
         }
     }

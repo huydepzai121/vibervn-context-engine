@@ -703,7 +703,11 @@
                          focus:outline-none focus:ring-2 focus:ring-blue-400 focus:border-blue-400 dark:focus:border-wiki-border-active">
             <option value="google">Google</option>
             <option value="openai">OpenAI</option>
+            <option value="typesafe">TypeSafe (Jev)</option>
           </select>
+          <p id="llm-typesafe-hint" data-i18n="llm.typesafeHint" class="hidden mt-1 text-xs text-gray-400 dark:text-wiki-text-muted">
+            Jev returns typed judgments, not text: each candidate chunk gets a relevance probability and low-scoring chunks are dropped. Agentic RAG, structured output and line pruning do not apply, and repo chat needs a Google/OpenAI model. Model defaults to jev-latest; get a key at console.typesafe.ai/keys.
+          </p>
         </div>
         <div id="llm-openai-base-url-wrapper" class="mb-4 hidden">
           <label data-i18n="llm.openaiBaseUrl" class="block text-xs font-medium text-gray-500 dark:text-wiki-text-muted mb-1" for="llm-openai-base-url">
@@ -1503,6 +1507,7 @@ const STR = {
   'llm.minPruneHelp':  { en: `Chunks smaller than this many lines are returned whole; larger ones may be narrowed to relevant line ranges.`,
                          vi: `Các chunk nhỏ hơn số dòng này được trả về nguyên vẹn; chunk lớn hơn có thể được thu hẹp về các khoảng dòng liên quan.`,
                          zh: `小于此行数的代码块将完整返回；较大的代码块可能被收窄到相关行范围。` },
+  'llm.typesafeHint':  { en: `Jev returns typed judgments, not text: each candidate chunk gets a relevance probability and low-scoring chunks are dropped. Agentic RAG, structured output and line pruning do not apply, and repo chat needs a Google/OpenAI model. Model defaults to jev-latest; get a key at console.typesafe.ai/keys.`, vi: `Jev trả về đánh giá có kiểu, không sinh văn bản: mỗi chunk ứng viên nhận một xác suất liên quan, chunk điểm thấp bị loại. Agentic RAG, structured output và cắt dòng không áp dụng; chat với repo cần model Google/OpenAI. Model mặc định là jev-latest; lấy key tại console.typesafe.ai/keys.`, zh: `Jev 返回类型化判断而非文本：每个候选块获得相关性概率，低分块被丢弃。Agentic RAG、结构化输出和行裁剪不适用；仓库聊天需要 Google/OpenAI 模型。模型默认为 jev-latest；在 console.typesafe.ai/keys 获取密钥。` },
   'llm.structured':    { en: `Use structured output`, vi: `Dùng structured output`, zh: `使用结构化输出` },
   'llm.structuredHelp':{ en: `Request the provider's native JSON output for reranking instead of XML tags. Providers without a JSON mode fall back to the XML path automatically.`,
                          vi: `Yêu cầu output JSON gốc của provider để rerank thay vì thẻ XML. Provider không hỗ trợ JSON sẽ tự động dùng đường XML.`,
@@ -2369,6 +2374,7 @@ function renderAll() {
   document.getElementById('llm-agentic-grep-read-wrapper').classList.toggle('hidden', !(cfg.llm.agentic_rag ?? false));
   document.getElementById('llm-openai-base-url').value = cfg.llm.openai_base_url || '';
   document.getElementById('llm-openai-base-url-wrapper').classList.toggle('hidden', (cfg.llm.provider || 'google') !== 'openai');
+  syncLlmProviderUi(cfg.llm.provider || 'google');
   document.getElementById('llm-openai-force-tool-use').checked = cfg.llm.openai_force_tool_use ?? false;
   const showForceToolUse = (cfg.llm.provider || 'google') === 'openai' && !!(cfg.llm.openai_base_url || '').trim();
   document.getElementById('llm-openai-force-tool-use-wrapper').classList.toggle('hidden', !showForceToolUse);
@@ -3601,9 +3607,17 @@ document.getElementById('embedding-dimensions').addEventListener('input', (e) =>
     saveDebounced();
   }
 });
+// Provider-specific bits of the LLM section: TypeSafe (Jev) gets its hint and
+// a jev-latest model placeholder.
+function syncLlmProviderUi(provider) {
+  const isTypesafe = provider === 'typesafe';
+  document.getElementById('llm-typesafe-hint').classList.toggle('hidden', !isTypesafe);
+  document.getElementById('llm-rerank-model').placeholder = isTypesafe ? 'jev-latest' : 'e.g. gemini-3.1-flash-lite';
+}
 document.getElementById('llm-provider').addEventListener('change', (e) => {
   if (cfg) {
     cfg.llm.provider = e.target.value;
+    syncLlmProviderUi(e.target.value);
     document.getElementById('llm-openai-base-url-wrapper').classList.toggle('hidden', e.target.value !== 'openai');
     const showForce = e.target.value === 'openai' && !!(cfg.llm.openai_base_url || '').trim();
     document.getElementById('llm-openai-force-tool-use-wrapper').classList.toggle('hidden', !showForce);
